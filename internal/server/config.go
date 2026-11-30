@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"strconv"
 	"strings"
@@ -16,6 +17,9 @@ import (
 const (
 	defaultKeepAlive     = 300 // seconds
 	defaultProtectedMode = "yes"
+
+	defaultExpireBatch = 1000
+	defaultExpireDelay = 10 * time.Millisecond
 )
 
 // Config keys
@@ -36,9 +40,11 @@ const (
 	LogConfig       = "logconfig"
 	AnnounceIP      = "replica_announce_ip"
 	AnnouncePort    = "replica_announce_port"
+	ExpireBatch     = "expire-batch"
+	ExpireDelay     = "expire-delay"
 )
 
-var validProperties = []string{RequirePass, LeaderAuth, ProtectedMode, MaxMemory, AutoGC, KeepAlive, LogConfig, ReplicaPriority, AnnouncePort, AnnounceIP}
+var validProperties = []string{RequirePass, LeaderAuth, ProtectedMode, MaxMemory, AutoGC, KeepAlive, LogConfig, ReplicaPriority, AnnouncePort, AnnounceIP, ExpireBatch, ExpireDelay}
 
 // Config is a tile38 config
 type Config struct {
@@ -72,6 +78,10 @@ type Config struct {
 	_announceIP     string
 	_announcePortP  string
 	_announcePort   int64
+	_expireBatchP   string
+	_expireBatch    int64
+	_expireDelayP   string
+	_expireDelay    time.Duration
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -102,6 +112,11 @@ func loadConfig(path string) (*Config, error) {
 		_logConfig:      gjson.Get(json, LogConfig).String(),
 		_announceIPP:    gjson.Get(json, AnnounceIP).String(),
 		_announcePortP:  gjson.Get(json, AnnouncePort).String(),
+		_expireBatchP: configString(json, ExpireBatch, "expire-batch-size",
+			"expire_batch", "expire_batch_size"),
+		_expireDelayP: configString(json, ExpireDelay, "expire-batch-delay",
+			"expire-interval", "expire_interval", "expire_delay",
+			"expire_batch_delay"),
 	}
 
 	if config._serverID == "" {
@@ -145,8 +160,23 @@ func loadConfig(path string) (*Config, error) {
 	if err := config.setProperty(AnnouncePort, config._announcePortP, true); err != nil {
 		return nil, err
 	}
+	if err := config.setProperty(ExpireBatch, config._expireBatchP, true); err != nil {
+		return nil, err
+	}
+	if err := config.setProperty(ExpireDelay, config._expireDelayP, true); err != nil {
+		return nil, err
+	}
 	config.write(false)
 	return config, nil
+}
+
+func configString(json string, names ...string) string {
+	for _, name := range names {
+		if value := gjson.Get(json, name); value.Exists() {
+			return value.String()
+		}
+	}
+	return ""
 }
 
 func (config *Config) write(writeProperties bool) {
@@ -183,6 +213,17 @@ func (config *Config) write(writeProperties bool) {
 			config._announcePortP = ""
 		} else {
 			config._announcePortP = strconv.FormatUint(uint64(config._announcePort), 10)
+		}
+		if config._expireBatch == defaultExpireBatch {
+			config._expireBatchP = ""
+		} else {
+			config._expireBatchP = strconv.FormatInt(config._expireBatch, 10)
+		}
+		if config._expireDelay == defaultExpireDelay {
+			config._expireDelayP = ""
+		} else {
+			config._expireDelayP = strconv.FormatInt(
+				config._expireDelay.Milliseconds(), 10)
 		}
 	}
 
@@ -239,6 +280,12 @@ func (config *Config) write(writeProperties bool) {
 	if config._announcePortP != "" {
 		m[AnnouncePort] = config._announcePortP
 	}
+	if config._expireBatchP != "" {
+		m[ExpireBatch] = config._expireBatchP
+	}
+	if config._expireDelayP != "" {
+		m[ExpireDelay] = config._expireDelayP
+	}
 	data, err := json.MarshalIndent(m, "", "\t")
 	if err != nil {
 		panic(err)
@@ -277,6 +324,31 @@ func parseMemSize(s string) (bytes int64, ok bool) {
 	return sz, true
 }
 
+func parseExpireDelay(s string) (time.Duration, error) {
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n < 0 {
+			return 0, errors.New("negative expire delay")
+		}
+		return time.Duration(n) * time.Millisecond, nil
+	}
+	delay, err := time.ParseDuration(s)
+	if err != nil || delay < 0 {
+		return 0, errors.New("invalid expire delay")
+	}
+	return delay, nil
+}
+
+func normalizeExpireProperty(name string) string {
+	switch strings.ToLower(name) {
+	case ExpireBatch, "expire-batch-size", "expire_batch", "expire_batch_size":
+		return ExpireBatch
+	case ExpireDelay, "expire-batch-delay", "expire-interval",
+		"expire_interval", "expire_delay", "expire_batch_delay":
+		return ExpireDelay
+	}
+	return name
+}
+
 func formatMemSize(sz int64) string {
 	if sz <= 0 {
 		return ""
@@ -299,6 +371,7 @@ func formatMemSize(sz int64) string {
 func (config *Config) setProperty(name, value string, fromLoad bool) error {
 	config.mu.Lock()
 	defer config.mu.Unlock()
+	name = normalizeExpireProperty(name)
 	var invalid bool
 	switch name {
 	default:
@@ -373,6 +446,28 @@ func (config *Config) setProperty(name, value string, fromLoad bool) error {
 				config._announcePort = int64(announcePort)
 			}
 		}
+	case ExpireBatch:
+		if value == "" {
+			config._expireBatch = defaultExpireBatch
+		} else {
+			batch, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || batch < 1 {
+				invalid = true
+			} else {
+				config._expireBatch = batch
+			}
+		}
+	case ExpireDelay:
+		if value == "" {
+			config._expireDelay = defaultExpireDelay
+		} else {
+			delay, err := parseExpireDelay(value)
+			if err != nil {
+				invalid = true
+			} else {
+				config._expireDelay = delay
+			}
+		}
 	}
 
 	if invalid {
@@ -383,6 +478,7 @@ func (config *Config) setProperty(name, value string, fromLoad bool) error {
 
 func (config *Config) getProperties(pattern string) map[string]interface{} {
 	m := make(map[string]interface{})
+	pattern = normalizeExpireProperty(pattern)
 	for _, name := range validProperties {
 		matched, _ := glob.Match(pattern, name)
 		if matched {
@@ -395,6 +491,7 @@ func (config *Config) getProperties(pattern string) map[string]interface{} {
 func (config *Config) getProperty(name string) string {
 	config.mu.RLock()
 	defer config.mu.RUnlock()
+	name = normalizeExpireProperty(name)
 	switch name {
 	default:
 		return ""
@@ -422,6 +519,10 @@ func (config *Config) getProperty(name string) string {
 		return config._announceIP
 	case AnnouncePort:
 		return strconv.FormatUint(uint64(config._announcePort), 10)
+	case ExpireBatch:
+		return strconv.FormatInt(config._expireBatch, 10)
+	case ExpireDelay:
+		return strconv.FormatInt(config._expireDelay.Milliseconds(), 10)
 	}
 }
 
@@ -565,6 +666,18 @@ func (config *Config) announcePort() int {
 	v := config._announcePort
 	config.mu.RUnlock()
 	return int(v)
+}
+func (config *Config) expireBatch() int {
+	config.mu.RLock()
+	v := config._expireBatch
+	config.mu.RUnlock()
+	return int(v)
+}
+func (config *Config) expireDelay() time.Duration {
+	config.mu.RLock()
+	v := config._expireDelay
+	config.mu.RUnlock()
+	return v
 }
 func (config *Config) setFollowHost(v string) {
 	config.mu.Lock()

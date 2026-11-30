@@ -29,6 +29,7 @@ func subTestKeys(g *testGroup) {
 	g.regSubTest("EXIST", keys_EXISTS_test)
 	g.regSubTest("FEXIST", keys_FEXISTS_test)
 	g.regSubTest("SET EX", keys_SET_EX_test)
+	g.regSubTest("EXPIRE BATCH", keys_EXPIRE_batch_test)
 	g.regSubTest("PDEL", keys_PDEL_test)
 	g.regSubTest("FIELDS", keys_FIELDS_test)
 	g.regSubTest("WHEREIN", keys_WHEREIN_test)
@@ -165,6 +166,62 @@ func keys_EXPIRE_test(mc *mockServer) error {
 		Do("EXPIRE", "mykey", "myid1", 1).JSON().Err("id not found"),
 	)
 }
+
+func keys_EXPIRE_batch_test(mc *mockServer) error {
+	const key = "expire-batch"
+	const count = 2000
+
+	if _, err := mc.Do("CONFIG", "SET", "expire-batch", "17"); err != nil {
+		return err
+	}
+	if _, err := mc.Do("CONFIG", "SET", "expire-delay", "1"); err != nil {
+		return err
+	}
+
+	cmds := make([][]interface{}, 0, count)
+	for i := 0; i < count; i++ {
+		cmds = append(cmds, []interface{}{
+			"SET", key, fmt.Sprintf("id-%d", i),
+			"STRING", "value", "EX", "1",
+		})
+	}
+	results, err := mc.DoPipeline(cmds)
+	if err != nil {
+		return err
+	}
+	for i, result := range results {
+		value, err := redis.String(result, nil)
+		if err != nil || value != "OK" {
+			return fmt.Errorf("set %d: %v", i, err)
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		result, err := mc.Do("SCAN", key, "COUNT")
+		if err != nil {
+			return err
+		}
+		remaining, err := redis.Int(result, nil)
+		if err != nil {
+			return err
+		}
+		if remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("expiration stalled with %d objects remaining",
+				remaining)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if _, err := mc.Do("SET", "expire-batch-live", "id", "POINT", 1, 2); err != nil {
+		return err
+	}
+	return nil
+}
+
 func keys_FSET_test(mc *mockServer) error {
 	return mc.DoBatch(
 		Do("SET", "mykey", "myid", "HASH", "9my5xp7").OK(),
